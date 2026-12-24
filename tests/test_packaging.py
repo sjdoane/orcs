@@ -14,12 +14,22 @@ import subprocess
 import sys
 import tomllib
 import zipfile
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 PYPROJECT = tomllib.loads((REPO / "pyproject.toml").read_text())
+
+
+def _python(*args: str, **env: str) -> subprocess.CompletedProcess:
+    """Run a fresh interpreter; a non-zero exit fails with its stderr."""
+    result = subprocess.run(
+        [sys.executable, *args], capture_output=True, text=True, env={**os.environ, **env}
+    )
+    assert result.returncode == 0, f"{args}\n{result.stderr}"
+    return result
 
 
 @pytest.fixture(scope="module")
@@ -36,6 +46,44 @@ def wheel(tmp_path_factory) -> zipfile.ZipFile:
     built = list(out.glob("orcs-*.whl"))
     assert len(built) == 1, f"expected one wheel, got {built}"
     return zipfile.ZipFile(built[0])
+
+
+@pytest.fixture(scope="module")
+def fresh(wheel, tmp_path_factory) -> dict[str, Future]:
+    """Every check that needs its own interpreter to import mjlab (~5 s each).
+
+    They stay separate processes, because one import can hide a fault in the
+    next, but they start together: in turn they took over a minute.
+    """
+    tmp = tmp_path_factory.mktemp("fresh")
+    site, runtime = tmp / "site-packages", tmp / "runtime"
+    wheel.extractall(site)
+    with ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
+        runs = {}
+        for entry in PYPROJECT["project"]["scripts"].values():
+            module, func = entry.split(":")
+            runs[entry] = pool.submit(
+                _python, "-c", f"import {module}; assert callable({module}.{func})"
+            )
+        runs["help"] = pool.submit(
+            _python, "-m", "orcs.cli.pseudo_retarget", "--help",
+            MPLCONFIGDIR=str(tmp / "matplotlib-help"),
+        )
+        runs["wheel"] = pool.submit(
+            _python,
+            "-c",
+            "from pathlib import Path; import mjlab, orcs; "
+            "from orcs.core.paths import REPO_ROOT; "
+            f"assert Path(orcs.__file__).is_relative_to(Path({str(site)!r})); "
+            f"assert REPO_ROOT == Path({str(runtime / 'orcs')!r})",
+            MPLCONFIGDIR=str(tmp / "matplotlib-wheel"),
+            ORCS_SKIP_DEP_CHECK="1",
+            PYTHONPATH=os.pathsep.join(
+                value for value in (str(site), os.environ.get("PYTHONPATH")) if value
+            ),
+            XDG_DATA_HOME=str(runtime),
+        )
+    return runs
 
 
 def test_rosters_ship(wheel):
@@ -114,15 +162,11 @@ def test_requires_python_covers_stdlib_used():
     assert floor.startswith(">=3.11"), floor
 
 
-def test_entry_points_resolve():
+@pytest.mark.parametrize("entry", PYPROJECT["project"]["scripts"].values())
+def test_entry_points_resolve(fresh, entry):
     """Declared console scripts must import — a renamed module is otherwise
     only discovered by a user typing the command."""
-    for entry in PYPROJECT["project"]["scripts"].values():
-        module, func = entry.split(":")
-        subprocess.run(
-            [sys.executable, "-c", f"import {module}; assert callable({module}.{func})"],
-            check=True, capture_output=True,
-        )
+    fresh[entry].result()
 
 
 def test_package_import_is_lightweight():
@@ -142,18 +186,9 @@ def test_mjlab_entry_point_targets_registration_module():
     }
 
 
-def test_cli_help_does_not_break_sibling_discovery(tmp_path):
+def test_cli_help_does_not_break_sibling_discovery(fresh):
     """A direct ORCS CLI import used to expose ORCS half-initialized to Vibe."""
-    env = os.environ.copy()
-    env["MPLCONFIGDIR"] = str(tmp_path / "matplotlib")
-    result = subprocess.run(
-        [sys.executable, "-m", "orcs.cli.pseudo_retarget", "--help"],
-        check=True,
-        capture_output=True,
-        text=True,
-        env=env,
-    )
-    assert "Failed to load task package" not in result.stderr
+    assert "Failed to load task package" not in fresh["help"].result().stderr
 
 
 def test_console_scripts_ship_in_wheel(wheel):
@@ -168,34 +203,6 @@ def test_console_scripts_ship_in_wheel(wheel):
     assert dict(parser["console_scripts"]) == PYPROJECT["project"]["scripts"]
 
 
-def test_wheel_imports_without_checkout_markers(wheel, tmp_path):
+def test_wheel_imports_without_checkout_markers(fresh):
     """A wheel has neither pyproject.toml nor deps.lock beside its package."""
-    site = tmp_path / "site-packages"
-    wheel.extractall(site)
-    runtime = tmp_path / "runtime"
-    env = os.environ.copy()
-    env.update(
-        {
-            "MPLCONFIGDIR": str(tmp_path / "matplotlib"),
-            "ORCS_SKIP_DEP_CHECK": "1",
-            "PYTHONPATH": os.pathsep.join(
-                value
-                for value in (str(site), env.get("PYTHONPATH"))
-                if value
-            ),
-            "XDG_DATA_HOME": str(runtime),
-        }
-    )
-    code = (
-        "from pathlib import Path; import mjlab, orcs; "
-        "from orcs.core.paths import REPO_ROOT; "
-        f"assert Path(orcs.__file__).is_relative_to(Path({str(site)!r})); "
-        f"assert REPO_ROOT == Path({str(runtime / 'orcs')!r})"
-    )
-    subprocess.run(
-        [sys.executable, "-c", code],
-        check=True,
-        capture_output=True,
-        text=True,
-        env=env,
-    )
+    fresh["wheel"].result()
